@@ -3,6 +3,7 @@
 import logging
 import time
 from dataclasses import dataclass, replace
+from numbers import Integral
 from typing import Callable, Dict, List, Optional, Tuple
 
 import GLOBALS
@@ -39,6 +40,24 @@ from .validation import (
     _validate_allocation,
     _validated_grants,
 )
+
+
+def _as_int(
+    value,
+    error_msg: str,
+    *,
+    min_value: Optional[int] = None,
+    max_value: Optional[int] = None,
+) -> int:
+    """Нормализовать Python/NumPy integer в int, отклоняя bool и float."""
+    if not isinstance(value, Integral) or isinstance(value, bool):
+        raise ValueError(error_msg)
+    normalized = int(value)
+    if min_value is not None and normalized < min_value:
+        raise ValueError(error_msg)
+    if max_value is not None and normalized > max_value:
+        raise ValueError(error_msg)
+    return normalized
 
 
 def default_lcid_for_bearer(bearer_id: int) -> int:
@@ -414,18 +433,17 @@ class SchedulerInterface:
         """
         if self._tti_binding is not None:
             raise RuntimeError("schedule() is not reentrant")
-        if not GLOBALS.is_integer(tti) or tti < 0:
-            raise ValueError("TTI должен быть неотрицательным целым числом")
-        tti = int(tti)
+        tti = _as_int(
+            tti, "TTI должен быть неотрицательным целым числом", min_value=0
+        )
         if tti <= self._last_tti:
             raise ValueError(f"TTI {tti} уже обработан или был начат")
 
         users = [dict(user) for user in users]
         for user in users:
-            uid = user["UE_ID"]
-            if not GLOBALS.is_integer(uid) or uid < 0:
-                raise ValueError("UE_ID must be a nonnegative integer")
-            user["UE_ID"] = int(uid)
+            user["UE_ID"] = _as_int(
+                user["UE_ID"], "UE_ID must be a nonnegative integer", min_value=0
+            )
         if len({user["UE_ID"] for user in users}) != len(users):
             raise ValueError("Duplicate UE_ID in schedule()")
 
@@ -534,6 +552,10 @@ class SchedulerInterface:
 
         # ЭТАП 5: PDCCH allocation
         ues_with_pdcch = self._allocate_pdcch(priority_list_filtered)
+        if self._last_pdcch_blocked_count > 0 and len(priority_list_filtered) < len(priority_list):
+            priority_list_filtered, ues_with_pdcch = self._fill_after_pdcch_block(
+                priority_list, priority_list_filtered, ues_with_pdcch
+            )
         attempted = len(ues_with_pdcch) + self._last_pdcch_blocked_count
         if attempted < len(priority_list_filtered):
             # Не учитывать резервных кандидатов после заполнения квоты.
@@ -584,6 +606,49 @@ class SchedulerInterface:
 
         # ЭТАП 8: Result formation
         return self._build_result(allocation, users, eligible_ues, tti)
+
+    def _fill_after_pdcch_block(
+        self,
+        priority_list: List[Dict],
+        priority_list_filtered: List[Dict],
+        ues_with_pdcch: List[Dict],
+    ) -> Tuple[List[Dict], List[Dict]]:
+        """Добирать UE, отсеянных предфильтром, если лидеры заблокированы по PDCCH."""
+        total_rb = self.lte_grid.rb_per_slot
+        estimated_rb = 0.0
+        for user in ues_with_pdcch:
+            wb_cqi = self._get_wb_cqi(user["UE_ID"])
+            bits_per_rb = self.amc.GET_BITS_PER_RB(wb_cqi) if _is_valid_cqi(wb_cqi) else 0
+            if bits_per_rb > 0:
+                estimated_rb += GLOBALS.bytes_to_bits(user.get("bs_buffer_size", 0)) / bits_per_rb
+
+        filtered = list(priority_list_filtered)
+        seen_ids = {u["UE_ID"] for u in filtered}
+        for user in priority_list:
+            ue_id = user["UE_ID"]
+            if ue_id in seen_ids:
+                continue
+            if self.max_dl_ue_tti and len(ues_with_pdcch) >= self.max_dl_ue_tti:
+                break
+            if ues_with_pdcch and estimated_rb >= total_rb:
+                break
+            cqi = self._get_wb_cqi(ue_id)
+            if not _is_valid_cqi(cqi):
+                continue
+            bits_per_rb = self.amc.GET_BITS_PER_RB(cqi)
+            if bits_per_rb <= 0:
+                continue
+            filtered.append(user)
+            seen_ids.add(ue_id)
+            required_cce = self.pdcch_manager.get_aggregation_level(cqi)
+            if self.pdcch_manager.allocate_cce(ue_id, required_cce):
+                user["allocated_cce"] = required_cce
+                ues_with_pdcch.append(user)
+                estimated_rb += GLOBALS.bytes_to_bits(user.get("bs_buffer_size", 0)) / bits_per_rb
+            else:
+                user["allocated_cce"] = 0
+                self._last_pdcch_blocked_count += 1
+        return filtered, ues_with_pdcch
 
     def _release_unused_cce(self, ues_with_pdcch, allocation):
         for user in ues_with_pdcch:
@@ -1437,7 +1502,7 @@ class PDCCHManager:
         pcfich = int(pcfich)
 
         self.bandwidth = bandwidth
-        self.pcfich    = pcfich
+        self.pcfich    = int(pcfich)
         self.verbose   = verbose
 
         self.total_cce = self._calculate_total_cce()
@@ -1446,10 +1511,12 @@ class PDCCHManager:
         if max_dl_cce_allowance is None:
             self.max_dl_cce = self.total_cce
         else:
-            if (not GLOBALS.is_integer(max_dl_cce_allowance)
-                    or not 1 <= max_dl_cce_allowance <= self.total_cce):
-                raise ValueError(f"max_dl_cce_allowance must be an integer in [1, {self.total_cce}]")
-            self.max_dl_cce = int(max_dl_cce_allowance)
+            self.max_dl_cce = _as_int(
+                max_dl_cce_allowance,
+                f"max_dl_cce_allowance must be an integer in [1, {self.total_cce}]",
+                min_value=1,
+                max_value=self.total_cce,
+            )
 
         # определение текущего tti
         self.num_assigned_cce = 0
@@ -1487,7 +1554,12 @@ class PDCCHManager:
         else:  # >= 3 MHz
             valid_pcfich = [1, 2, 3]
 
-        if not GLOBALS.is_integer(pcfich) or pcfich not in valid_pcfich:
+        pcfich_value = _as_int(
+            pcfich,
+            f"Invalid pcfich: {pcfich} for bandwidth {bandwidth} MHz. "
+            f"Valid values: {valid_pcfich}",
+        )
+        if pcfich_value not in valid_pcfich:
             raise ValueError(
                 f"Invalid pcfich: {pcfich} for bandwidth {bandwidth} MHz. "
                 f"Valid values: {valid_pcfich}"
@@ -1638,8 +1710,9 @@ class PDCCHManager:
             Метод НЕ изменяет состояние PDCCHManager, только проверяет.
             Для фактического выделения используйте allocate_cce().
         """
-        if not GLOBALS.is_integer(required_cce) or required_cce <= 0:
-            raise ValueError("required_cce must be a positive integer")
+        required_cce = _as_int(
+            required_cce, "required_cce must be a positive integer", min_value=1
+        )
         available_cce = self.max_dl_cce - self.num_assigned_cce
 
         is_available  = required_cce <= available_cce
@@ -1677,11 +1750,8 @@ class PDCCHManager:
             - Перед вызовом рекомендуется использовать check_cce_availability()
             - При повторном выделении одному UE выдается warning и возвращается False
         """
-        if not GLOBALS.is_integer(ue_id) or ue_id < 0:
-            raise ValueError("UE_ID must be a nonnegative integer")
-        if not GLOBALS.is_integer(cce_count) or cce_count <= 0:
-            raise ValueError("cce_count must be a positive integer")
-        ue_id, cce_count = int(ue_id), int(cce_count)
+        ue_id = _as_int(ue_id, "UE_ID must be a nonnegative integer", min_value=0)
+        cce_count = _as_int(cce_count, "cce_count must be a positive integer", min_value=1)
         # Проверка получил ли уже этот UE CCE в этом TTI
         if ue_id in self.cce_allocations:
             if self.verbose:
