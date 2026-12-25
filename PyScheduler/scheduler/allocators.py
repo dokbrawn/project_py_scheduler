@@ -15,6 +15,7 @@ from .contracts import (
     _resolve_rbg_cqi,
     _sigmoid_delay_function,
     _total_rbgs,
+    _validate_grouping_parameter,
     _wb_bits_per_rb,
 )
 
@@ -465,13 +466,19 @@ class BasicQosAwareAllocator(_ResultAllocateMixin, ResourceAllocator):
     channel_awareness = ("WB", "SB")
 
     def __init__(self, grouping_parameter=50, metric_mode="coita"):
-        if grouping_parameter <= 0:
-            raise ValueError("grouping_parameter must be positive")
         if metric_mode not in ("coita", "pf"):
             raise ValueError("metric_mode must be coita or pf")
         self.grouping_parameter = grouping_parameter
         self.metric_mode = metric_mode
         self.prefilter_strategy = PassThroughPrefilter("BasicQoS per-RBG selection")
+
+    @property
+    def grouping_parameter(self) -> int:
+        return self._grouping_parameter
+
+    @grouping_parameter.setter
+    def grouping_parameter(self, value: int) -> None:
+        self._grouping_parameter = _validate_grouping_parameter(value)
 
     def allocate_result(self, tti, ues_with_pdcch, eligible_ues, views, state) -> AllocationResult:
         allocation = {u['UE_ID']: [] for u in eligible_ues}

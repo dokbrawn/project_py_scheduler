@@ -6,6 +6,7 @@ from .contracts import (
     ReadOnlyStateView,
     SchedulingViews,
     _sigmoid_delay_function,
+    _validate_grouping_parameter,
     _wb_bits_per_rb,
 )
 
@@ -180,14 +181,18 @@ class BasicQosAwareRanker:
     """Стратегия ранжирования BasicQosAware по GBR/non-GBR и HOL-группам (M7a)."""
 
     channel_awareness: Tuple[str, ...] = ("WB", "SB")
-    __slots__ = ("grouping_parameter",)
+    __slots__ = ("_grouping_parameter",)
 
     def __init__(self, grouping_parameter: int = 50) -> None:
-        if grouping_parameter <= 0:
-            raise ValueError(
-                f"grouping_parameter must be positive, got {grouping_parameter}"
-            )
         self.grouping_parameter = grouping_parameter
+
+    @property
+    def grouping_parameter(self) -> int:
+        return self._grouping_parameter
+
+    @grouping_parameter.setter
+    def grouping_parameter(self, value: int) -> None:
+        self._grouping_parameter = _validate_grouping_parameter(value)
 
     def rank(
         self,
